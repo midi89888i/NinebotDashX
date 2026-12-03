@@ -1,0 +1,320 @@
+--- a/NinebotDashX/NinebotVehicleConnection.swift
++++ b/NinebotDashX/NinebotVehicleConnection.swift
+@@ -32,6 +32,25 @@
+     @Published private(set) var staleKeyVehicleName: String?
+ 
+     var onLog: ((String) -> Void)?
++    private let fileAckLock = NSCondition()
++    private var fileAcks: [UInt16: Data] = [:]
++
++    /// 固件/皮肤文件传输（0x76 文件信息 / 0x77 数据块 / 0x78 整包 CRC / 0x8b 应用），与 send() 同一帧格式与加密。
++    func sendFileFrame(command: UInt8, index: UInt8, payload: Data) throws {
++        try send(command: command, destination: 0x23, index: index, payload: payload)
++    }
++
++    func consumeFileAck(command: UInt8, index: UInt8, timeout: TimeInterval) -> Data? {
++        let key = UInt16(command) << 8 | UInt16(index)
++        let deadline = Date().addingTimeInterval(timeout)
++        fileAckLock.lock()
++        while fileAcks[key] == nil {
++            if !fileAckLock.wait(until: deadline) { break }
++        }
++        let value = fileAcks.removeValue(forKey: key)
++        fileAckLock.unlock()
++        return value
++    }
+ 
+     var canBeginPairing: Bool {
+         purpose == .pairing && phase == .needsPairing && peripheral?.state == .connected
+@@ -439,6 +458,13 @@
+             : ""
+         logBLE("RX src=0x\(String(format: "%02X", Int(frame.src))) dst=0x\(String(format: "%02X", Int(frame.dst))) cmd=0x\(String(format: "%02X", Int(frame.command))) idx=0x\(String(format: "%02X", Int(frame.index))) len=\(frame.payload.count)\(dataDetail) phase=\(phase.rawValue)")
+         guard frame.dst == 0x3e, !disconnecting else { return }
++        if frame.src == 0x23, [0x01, 0x76, 0x77, 0x78, 0x8b].contains(frame.command) {
++            fileAckLock.lock()
++            fileAcks[UInt16(frame.command) << 8 | UInt16(frame.index)] = frame.payload
++            fileAckLock.broadcast()
++            fileAckLock.unlock()
++            return
++        }
+         if frame.src == 0x23, frame.command == 0x71 {
+             if frame.index == 0xff, frame.payload == Data([0]), authenticated, purpose == .projection {
+                 handleDashboardExit()
+--- a/NinebotDashX/VehicleNavigationPolicy.swift
++++ b/NinebotDashX/VehicleNavigationPolicy.swift
+@@ -16,6 +16,14 @@
+             return authenticated && wantsNavigation && frame.payload == Data([1])
+         case (0x23, 0x71, 0xff):
+             return authenticated && !wantsNavigation && frame.payload.isEmpty
++        case (0x23, 0x76, 1):
++            return authenticated && frame.payload.count == 27
++        case (0x23, 0x77, _):
++            return authenticated && (1...128).contains(frame.payload.count)
++        case (0x23, 0x78, 0):
++            return authenticated && frame.payload == Data([0x73, 0x33, 0x1b, 0xfb])
++        case (0x23, 0x8b, 1):
++            return authenticated && frame.payload.count == 6
+         default:
+             return false
+         }
+--- a/NinebotDashX/SettingsView.swift
++++ b/NinebotDashX/SettingsView.swift
+@@ -1,9 +1,12 @@
+ import SwiftUI
++import CryptoKit
++import UniformTypeIdentifiers
+ 
+ struct SettingsView: View {
+     @EnvironmentObject var controller: DashboardController
+     @Environment(\.dismiss) private var dismiss
+     @State private var exportFile: ExportFile?
++    @State private var showFlash = false
+ 
+     var body: some View {
+         NavigationStack {
+@@ -44,6 +47,12 @@
+                     .frame(height: 240)
+                 }
+ 
++                Section("仪表固件") {
++                    Button("刷入仪表固件（BLE 直推）") { showFlash = true }
++                    Text("选 025F.bin 后经已认证会话推送 0x76/0x77/0x78/0x8b，31,271 块，约 12–30 分钟。")
++                        .font(.caption).foregroundStyle(.secondary)
++                }
++
+                 Section("安全提示") {
+                     Text("蓝牙连接严格只读，绝不发送任何修改车辆设置或控车指令；车辆配对密钥仅加密保存在本机钥匙串。")
+                         .font(.caption).foregroundStyle(.secondary)
+@@ -60,6 +69,9 @@
+             .sheet(item: $exportFile) { file in
+                 ActivityShareSheet(items: [file.url])
+             }
++            .sheet(isPresented: $showFlash) {
++                NinebotFlashSheet(connection: controller.vehicle)
++            }
+         }
+     }
+ 
+@@ -83,3 +95,222 @@
+     }
+     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+ }
++
++// MARK: - 仪表固件刷写（0x76 → 0x77 × N → 0x78 → 0x8b）
++
++final class NinebotOTAUploader: @unchecked Sendable {
++    struct Options {
++        var resourceType: UInt8 = 0x03
++        var resourceID: UInt32 = 0x0000_025F
++        var version: UInt16 = 0x050F
++        var chunkSize = 128
++        var blockTimeout: TimeInterval = 4
++
++        /// 从 025F.bin 的 D2X5 头读取版本（0x14…0x15）。
++        static func from(header: Data) -> Options? {
++            let bytes = [UInt8](header.prefix(0x18))
++            guard bytes.count >= 0x18, Array(bytes[0...3]) == [0x44, 0x32, 0x58, 0x35] else { return nil }
++            var options = Options()
++            options.version = UInt16(bytes[0x14]) << 8 | UInt16(bytes[0x15])
++            return options
++        }
++    }
++
++    enum OTAError: LocalizedError {
++        case short, timeout(UInt8, UInt8), rejected(String)
++        var errorDescription: String? {
++            switch self {
++            case .short: return "文件小于容器头，选错了文件"
++            case let .timeout(cmd, idx): return "等待回包超时 cmd=0x\(String(format: "%02X", cmd)) index=0x\(String(format: "%02X", idx))"
++            case let .rejected(text): return "仪表拒绝：\(text)"
++            }
++        }
++    }
++
++    var onLog: ((String) -> Void)?
++    var onProgress: ((Double, Int, Int) -> Void)?
++
++    private let send: (UInt8, UInt8, Data) throws -> Void
++    private let waitAck: (UInt8, UInt8, TimeInterval) -> Data?
++    private let queue = DispatchQueue(label: "NinebotOTA", qos: .userInitiated)
++
++    init(send: @escaping (UInt8, UInt8, Data) throws -> Void,
++         waitAck: @escaping (UInt8, UInt8, TimeInterval) -> Data?) {
++        self.send = send
++        self.waitAck = waitAck
++    }
++
++    static func hex(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
++
++    func flash(_ firmware: Data, options: Options, done: @escaping (String) -> Void) {
++        queue.async { [self] in
++            do {
++                try run(firmware, options)
++                done("完成：仪表正在应用新固件")
++            } catch {
++                done("失败：\(error.localizedDescription)")
++            }
++        }
++    }
++
++    private func run(_ firmware: Data, _ options: Options) throws {
++        guard firmware.count > 0x80 else { throw OTAError.short }
++        log("固件 \(firmware.count) 字节 md5=\(NinebotOTAUploader.hex(Data(Insecure.MD5.hash(data: firmware)))) resType=0x\(String(format: "%02X", options.resourceType))")
++
++        var info = Data()
++        info.nbLE32(UInt32(firmware.count))
++        info.append(options.resourceType)
++        info.nbLE32(options.resourceID)
++        info.nbLE16(options.version)
++        info.append(Data(Insecure.MD5.hash(data: firmware)))
++        try send(0x76, 1, info)
++        guard let infoAck = waitAck(0x76, 1, 6) else { throw OTAError.timeout(0x76, 1) }
++        log("fileInfo 回包 " + NinebotOTAUploader.hex(infoAck))
++
++        let total = (firmware.count + options.chunkSize - 1) / options.chunkSize
++        log("开始写入 \(total) 块")
++        for index in 0..<total {
++            let offset = index * options.chunkSize
++            let block = firmware.subdata(in: offset..<min(offset + options.chunkSize, firmware.count))
++            try send(0x77, UInt8(index & 0xFF), block)
++            guard waitAck(0x77, UInt8(index & 0xFF), options.blockTimeout) != nil else {
++                throw OTAError.timeout(0x77, UInt8(index & 0xFF))
++            }
++            if index % 64 == 0 || index == total - 1 {
++                onProgress?(Double(index + 1) / Double(total), index + 1, total)
++            }
++        }
++
++        try send(0x78, 0, Data([0x73, 0x33, 0x1b, 0xfb]))
++        guard waitAck(0x78, 0, 6) != nil else { throw OTAError.timeout(0x78, 0) }
++        log("整包 CRC 已确认")
++
++        var set = Data()
++        set.nbLE32(options.resourceID)
++        set.nbLE16(options.version)
++        try send(0x8b, 1, set)
++        guard waitAck(0x8b, 1, 8) != nil else { throw OTAError.timeout(0x8b, 1) }
++        log("应用指令已下发")
++    }
++
++    private func log(_ line: String) { onLog?(line) }
++}
++
++private extension Data {
++    mutating func nbLE16(_ value: UInt16) {
++        append(UInt8(truncatingIfNeeded: value))
++        append(UInt8(truncatingIfNeeded: value >> 8))
++    }
++    mutating func nbLE32(_ value: UInt32) {
++        append(UInt8(truncatingIfNeeded: value))
++        append(UInt8(truncatingIfNeeded: value >> 8))
++        append(UInt8(truncatingIfNeeded: value >> 16))
++        append(UInt8(truncatingIfNeeded: value >> 24))
++    }
++}
++
++struct NinebotFlashSheet: View {
++    let connection: NinebotVehicleConnection
++    @Environment(\.dismiss) private var dismiss
++    @State private var picking = false
++    @State private var firmware: Data?
++    @State private var name = ""
++    @State private var progress = 0.0
++    @State private var status = "待开始"
++    @State private var log = ""
++    @State private var running = false
++    @State private var resType = "03"
++    @State private var resID = "0000025F"
++    @State private var resVer = "050F"
++
++    var body: some View {
++        NavigationStack {
++            Form {
++                Section("固件文件") {
++                    Button("选择 025F.bin…") { picking = true }
++                    if let firmware {
++                        Text("\(name) · \(firmware.count) 字节")
++                        Text("md5 " + NinebotOTAUploader.hex(Data(Insecure.MD5.hash(data: firmware))))
++                            .font(.caption.monospaced())
++                    }
++                }
++                Section("文件头参数") {
++                    LabeledContent("资源类型") { TextField("03", text: $resType).multilineTextAlignment(.trailing) }
++                    LabeledContent("资源 ID") { TextField("0000025F", text: $resID).multilineTextAlignment(.trailing) }
++                    LabeledContent("版本") { TextField("050F", text: $resVer).multilineTextAlignment(.trailing) }
++                }
++                Section("进度") {
++                    ProgressView(value: progress) { Text(status) }
++                    Button(running ? "刷写中…" : "开始刷写") { start() }
++                        .disabled(running || firmware == nil)
++                }
++                Section("日志") {
++                    ScrollView {
++                        Text(log)
++                            .font(.system(.caption2, design: .monospaced))
++                            .frame(maxWidth: .infinity, alignment: .leading)
++                    }
++                    .frame(height: 200)
++                }
++            }
++            .navigationTitle("仪表固件刷写")
++            .toolbar {
++                ToolbarItem(placement: .navigationBarTrailing) { Button("关闭") { dismiss() } }
++            }
++            .fileImporter(isPresented: $picking, allowedContentTypes: [.data]) { result in
++                guard case let .success(url) = result else { return }
++                let scoped = url.startAccessingSecurityScopedResource()
++                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
++                firmware = try? Data(contentsOf: url)
++                name = url.lastPathComponent
++                if let firmware, let options = NinebotOTAUploader.Options.from(header: firmware) {
++                    resVer = String(format: "%04X", options.version)
++                }
++            }
++        }
++    }
++
++    private func start() {
++        guard let firmware else { return }
++        running = true
++        progress = 0
++        log = ""
++        status = "准备中"
++        var options = NinebotOTAUploader.Options()
++        options.resourceType = UInt8(resType, radix: 16) ?? options.resourceType
++        options.resourceID = UInt32(resID, radix: 16) ?? options.resourceID
++        options.version = UInt16(resVer, radix: 16) ?? options.version
++        let link = connection
++        let uploader = NinebotOTAUploader(
++            send: { command, index, payload in
++                var failure: Error?
++                DispatchQueue.main.sync {
++                    do { try link.sendFileFrame(command: command, index: index, payload: payload) }
++                    catch { failure = error }
++                }
++                if let failure { throw failure }
++            },
++            waitAck: { command, index, timeout in
++                link.consumeFileAck(command: command, index: index, timeout: timeout)
++            })
++        uploader.onLog = { line in
++            DispatchQueue.main.async {
++                log += line + "\n"
++                status = line
++            }
++        }
++        uploader.onProgress = { value, written, total in
++            DispatchQueue.main.async {
++                progress = value
++                status = "\(written)/\(total) 块"
++            }
++        }
++        uploader.flash(firmware, options: options) { result in
++            DispatchQueue.main.async {
++                running = false
++                log += result + "\n"
++                status = result
++            }
++        }
++    }
++}
